@@ -1,0 +1,163 @@
+name: Deploy Streamlit App to Snowflake
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'streamlit_app/**'
+      - '.github/workflows/streamlit-deploy.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'streamlit_app/**'
+      - '.github/workflows/streamlit-deploy.yml'
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  test:
+    name: Test Streamlit App
+    runs-on: ubuntu-latest
+    environment: staging
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install streamlit pytest
+          if [ -f streamlit_app/requirements.txt ]; then
+            pip install -r streamlit_app/requirements.txt
+          fi
+
+      - name: Run tests
+        run: |
+          if [ -d streamlit_app/tests ]; then
+            pytest streamlit_app/tests -v
+          else
+            echo "No tests found in streamlit_app/tests directory"
+          fi
+
+      - name: Validate Streamlit app syntax
+        run: |
+          python -m py_compile streamlit_app/*.py
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: test
+    runs-on: ubuntu-latest
+    environment: staging
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Snowflake CLI
+        uses: snowflakedb/snowflake-cli-action@v2.0
+        with:
+          cli-version: "3.11.0"
+          use-oidc: true
+
+      - name: Deploy to Staging Snowflake
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ vars.SNOWFLAKE_STAGING_USER }}
+          SNOWFLAKE_DATABASE: ${{ vars.SNOWFLAKE_STAGING_DATABASE }}
+          SNOWFLAKE_SCHEMA: ${{ vars.SNOWFLAKE_STAGING_SCHEMA }}
+          SNOWFLAKE_WAREHOUSE: ${{ vars.SNOWFLAKE_STAGING_WAREHOUSE }}
+          SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_STAGING_ROLE }}
+        run: |
+          snow connection test -x
+          
+          cd streamlit_app
+          
+          snow streamlit deploy \
+            --connection default \
+            --database $SNOWFLAKE_DATABASE \
+            --schema $SNOWFLAKE_SCHEMA \
+            --warehouse $SNOWFLAKE_WAREHOUSE \
+            --role $SNOWFLAKE_ROLE \
+            --replace
+
+      - name: Comment PR with staging URL
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const stagingUrl = `https://app.snowflake.com/${process.env.SNOWFLAKE_ACCOUNT}/#/streamlit-apps`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `✅ Streamlit app deployed to staging environment!\n\n📱 View staging app: ${stagingUrl}`
+            });
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+
+  deploy-production:
+    name: Deploy to Production
+    needs: [test, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Snowflake CLI
+        uses: snowflakedb/snowflake-cli-action@v2.0
+        with:
+          cli-version: "3.11.0"
+          use-oidc: true
+
+      - name: Deploy to Production Snowflake
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ vars.SNOWFLAKE_PROD_USER }}
+          SNOWFLAKE_DATABASE: ${{ vars.SNOWFLAKE_PROD_DATABASE }}
+          SNOWFLAKE_SCHEMA: ${{ vars.SNOWFLAKE_PROD_SCHEMA }}
+          SNOWFLAKE_WAREHOUSE: ${{ vars.SNOWFLAKE_PROD_WAREHOUSE }}
+          SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_PROD_ROLE }}
+        run: |
+          snow connection test -x
+          
+          cd streamlit_app
+          
+          snow streamlit deploy \
+            --connection default \
+            --database $SNOWFLAKE_DATABASE \
+            --schema $SNOWFLAKE_SCHEMA \
+            --warehouse $SNOWFLAKE_WAREHOUSE \
+            --role $SNOWFLAKE_ROLE \
+            --replace
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "🚀 Successfully deployed Streamlit app to production!"
+          echo "Account: $SNOWFLAKE_ACCOUNT"
+          echo "Database: $SNOWFLAKE_DATABASE"
+          echo "Schema: $SNOWFLAKE_SCHEMA"
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_DATABASE: ${{ vars.SNOWFLAKE_PROD_DATABASE }}
+          SNOWFLAKE_SCHEMA: ${{ vars.SNOWFLAKE_PROD_SCHEMA }}
